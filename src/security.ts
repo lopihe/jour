@@ -27,8 +27,9 @@ export function wipeSessionLike(value: {
 }
 
 export function installNoPersistenceGuards(): void {
-  // This app intentionally does not use localStorage, IndexedDB, Cache Storage,
-  // cookies, service workers, analytics, or network APIs at runtime.
+  // This app intentionally avoids localStorage, sessionStorage, cookies,
+  // service workers, analytics, and network APIs at runtime. IndexedDB is used
+  // only for encrypted journal snapshots.
 }
 
 export function clearSensitiveFormElement(element: HTMLInputElement | HTMLTextAreaElement): void {

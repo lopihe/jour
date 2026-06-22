@@ -122,6 +122,56 @@ export async function encryptJournal(plaintext: string, password: string): Promi
   }
 }
 
+export interface SnapshotPayload {
+  fileName: string
+  data: string
+}
+
+export async function deriveSnapshotEncryptionKey(password: string, salt: Uint8Array): Promise<CryptoKey> {
+  const passwordBytes = new TextEncoder().encode(password)
+  try {
+    return deriveSnapshotKey(passwordBytes, salt, ['encrypt', 'decrypt'])
+  } finally {
+    wipeBytes(passwordBytes)
+  }
+}
+
+export async function encryptSnapshot(
+  payload: SnapshotPayload,
+  key: CryptoKey,
+): Promise<{ iv: Uint8Array, cipherText: Uint8Array }> {
+  const plainTextBytes = new TextEncoder().encode(JSON.stringify(payload))
+  const iv = new Uint8Array(12)
+  crypto.getRandomValues(iv)
+  try {
+    const cipherText = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: ownedBytes(iv) }, key, ownedBytes(plainTextBytes)))
+    return { iv, cipherText }
+  } finally {
+    wipeBytes(plainTextBytes)
+  }
+}
+
+export async function decryptSnapshot(
+  payload: { salt: Uint8Array, iv: Uint8Array, cipherText: Uint8Array },
+  password: string,
+): Promise<SnapshotPayload> {
+  const passwordBytes = new TextEncoder().encode(password)
+  try {
+    const key = await deriveSnapshotKey(passwordBytes, payload.salt, ['decrypt'])
+    const plainText = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: ownedBytes(payload.iv) },
+      key,
+      ownedBytes(payload.cipherText),
+    )
+    const decoded = new TextDecoder('utf-8', { fatal: true }).decode(plainText)
+    return JSON.parse(decoded) as SnapshotPayload
+  } catch {
+    throw new DecryptionFailedError()
+  } finally {
+    wipeBytes(passwordBytes)
+  }
+}
+
 async function decryptJrnlV2(tokenBytes: Uint8Array, passwordBytes: Uint8Array): Promise<Uint8Array> {
   const token = decodeBase64Url(new TextDecoder().decode(tokenBytes).trim())
   if (token.length < 73 || token[0] !== 0x80) throw new DecryptionFailedError()
@@ -179,6 +229,26 @@ async function derivePasswordVerifierHash(
     256,
   )
   return new Uint8Array(bits)
+}
+
+async function deriveSnapshotKey(
+  passwordBytes: Uint8Array,
+  salt: Uint8Array,
+  usages: KeyUsage[],
+): Promise<CryptoKey> {
+  const baseKey = await crypto.subtle.importKey('raw', ownedBytes(passwordBytes), 'PBKDF2', false, ['deriveKey'])
+  return crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      hash: 'SHA-256',
+      salt: ownedBytes(salt),
+      iterations: 100_000,
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    usages,
+  )
 }
 
 async function decryptJrnlV1(bytes: Uint8Array, passwordBytes: Uint8Array): Promise<Uint8Array> {

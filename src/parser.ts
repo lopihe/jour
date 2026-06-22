@@ -9,6 +9,9 @@ const SENTENCE_SPLITTER_RE = /([.!?\u2026\u203C\u203D\u2047\u2048\u2049\u22EF\uF
 export function parseJournal(text: string): { entries: JournalEntry[], warnings: ParseWarning[] } {
   const entries: JournalEntry[] = []
   const warnings: ParseWarning[] = []
+  if (!text.trim()) {
+    return { entries, warnings }
+  }
   const matches = [...text.matchAll(DATE_HEADER_RE)]
 
   if (matches.length === 0) {
@@ -123,30 +126,60 @@ function makeEntry(input: {
   const rawText = starred
     ? input.rawText.replace(/^\s*\*\s*/, '').replace(/\s*\*\s*(?=\r?\n|$)/, '')
     : input.rawText
-  const [title, body] = splitTitle(stripAnnotationDefinitions(rawText))
+  const split = splitEntryText(stripAnnotationDefinitions(rawText))
 
   return {
     id: input.id,
     timestampUtc: input.date,
-    title,
-    body,
+    title: split.title,
+    body: split.body,
     rawText,
     starred,
     source: input.source,
   }
 }
 
-function splitTitle(text: string): [string, string] {
-  const leftTrimmed = text.replace(/^\s+/, '')
+export interface EntryTextSplit {
+  title: string
+  body: string
+  titleStart: number
+  titleEnd: number
+  bodyStart: number
+}
+
+export function splitEntryText(text: string): EntryTextSplit {
+  const leftTrimLength = text.match(/^\s*/)?.[0].length ?? 0
+  const leftTrimmed = text.slice(leftTrimLength)
   const newline = leftTrimmed.search(/\n/)
   if (newline >= 0) {
-    return [leftTrimmed.slice(0, newline).trim(), leftTrimmed.slice(newline + 1).trim()]
+    return {
+      title: leftTrimmed.slice(0, newline).trim(),
+      body: leftTrimmed.slice(newline + 1).trim(),
+      titleStart: leftTrimLength,
+      titleEnd: leftTrimLength + leftTrimmed.slice(0, newline).trimEnd().length,
+      bodyStart: leftTrimLength + newline + 1,
+    }
   }
 
   const sentence = SENTENCE_SPLITTER_RE.exec(leftTrimmed)
-  if (!sentence?.index && sentence?.index !== 0) return [leftTrimmed, '']
+  if (!sentence?.index && sentence?.index !== 0) {
+    const trimmed = leftTrimmed.trim()
+    return {
+      title: trimmed,
+      body: '',
+      titleStart: leftTrimLength,
+      titleEnd: leftTrimLength + leftTrimmed.trimEnd().length,
+      bodyStart: text.length,
+    }
+  }
   const end = sentence.index + sentence[0].length
-  return [leftTrimmed.slice(0, end).trim(), leftTrimmed.slice(end).trim()]
+  return {
+    title: leftTrimmed.slice(0, end).trim(),
+    body: leftTrimmed.slice(end).trim(),
+    titleStart: leftTrimLength,
+    titleEnd: leftTrimLength + leftTrimmed.slice(0, end).trimEnd().length,
+    bodyStart: leftTrimLength + end,
+  }
 }
 
 function parseJrnlTimestamp(value: string): Date | null {

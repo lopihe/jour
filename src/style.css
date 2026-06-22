@@ -6,6 +6,8 @@
   --white: #f2f2f2;
   --save: #1f6b3b;
   --save-hover: #2d8c50;
+  --new-entry: #0d2414;
+  --new-entry-hover: #15371f;
   --locked: #205f93;
   --locked-hover: #2f7dbd;
   --close: #7a2424;
@@ -236,23 +238,20 @@ h2 {
   justify-items: end;
 }
 
-.drop-zone label {
+.drop-zone button {
   display: inline-grid;
   width: 96px;
   min-height: 36px;
   place-items: center;
-  border: 1px solid var(--mid);
   padding: 0 14px;
   text-align: center;
-  cursor: pointer;
 }
 
-.drop-zone.dragging label {
+.drop-zone.dragging button {
   background: var(--dark);
 }
 
-.drop-zone span {
-  color: var(--white);
+.drop-zone button {
   font-size: 1rem;
 }
 
@@ -287,6 +286,15 @@ h2 {
 
 .journal-actions-center {
   justify-self: center;
+}
+
+#openNewEntry {
+  border-color: #1d4328;
+  background: var(--new-entry);
+}
+
+#openNewEntry:hover {
+  background: var(--new-entry-hover);
 }
 
 .status {
@@ -381,23 +389,15 @@ h2 {
   background: transparent;
 }
 
-.annotation-toggle::after {
-  content: "+";
-  margin-left: 2px;
-  color: var(--mid);
-  font-size: 0.72em;
-  font-weight: 700;
-  vertical-align: super;
-}
-
-.annotation-toggle[aria-expanded="true"]::after {
-  content: "-";
-}
-
 .annotation-content {
-  display: inline;
-  margin-left: 0.35em;
+  display: block;
+  margin: 6px 0 0 18px;
   color: var(--white);
+}
+
+.annotation-inline .annotation-content {
+  display: inline;
+  margin: 0 0 0 0.35em;
 }
 
 .annotation-content[hidden] {

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:single": "npm run build && node scripts/build-single-file.mjs",
     "preview": "vite preview"
   },
   "devDependencies": {

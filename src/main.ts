@@ -1,15 +1,26 @@
 import './style.css'
-import { normalizeLabel, parseAnnotationDocument } from './annotations'
-import { createPasswordVerifier, DecryptionFailedError, decryptJournal, encryptJournal, verifyPassword } from './crypto'
+import {
+  normalizeLabel,
+  parseAnnotationDocument,
+  sliceAnnotationSegments,
+  trimAnnotationSegments,
+  type AnnotationNode,
+  type AnnotationSegment,
+} from './annotations'
+import { createPasswordVerifier, DecryptionFailedError, decryptJournal, deriveSnapshotEncryptionKey, encryptJournal, verifyPassword } from './crypto'
 import { fileNeedsPassword, loadEncryptedJournal, loadPlainJournal } from './journal'
-import { createEntryFromRaw, formatEntryForJrnl, updateEntryRawText } from './parser'
+import { createEntryFromRaw, formatEntryForJrnl, splitEntryText, updateEntryRawText } from './parser'
+import { clearPersistedSnapshot, loadPersistedSnapshot, restorePersistedSnapshot, savePersistedSnapshot, type PersistedJournalSnapshot } from './persistence'
 import { saveBytes } from './save'
 import { clearSensitiveFormElement, installNoPersistenceGuards, wipeSessionLike } from './security'
+import { deserializeSnapshotPayload, serializeSnapshotPayload } from './snapshot'
 import type { JournalEntry, JournalSession } from './types'
 
 type View = 'load' | 'journal' | 'failed'
 type EntryOverlay = { mode: 'create' } | { mode: 'edit', entryId: string }
-type EncryptionOverlay = { mode: 'encrypt' | 'decrypt' | 'load' | 'save', error: string }
+type EncryptionOverlay =
+  | { mode: 'encrypt' | 'decrypt' | 'load' | 'save', error: string }
+  | { mode: 'restore', error: string, context: 'in-place' }
 interface AnnotationOverlay {
   selectionStart: number
   selectionEnd: number
@@ -17,7 +28,10 @@ interface AnnotationOverlay {
   content: string
 }
 
+const STATIC_SNAPSHOT_PASSWORD = 'jour-snapshot-static-v1'
+
 interface AppState {
+  booting: boolean
   view: View
   file: File | null
   session: JournalSession | null
@@ -30,6 +44,10 @@ interface AppState {
   passwordError: string
   saveStatus: string
   busy: boolean
+  hasUnexportedChanges: boolean
+  persistedSnapshot: PersistedJournalSnapshot | null
+  snapshotKey: CryptoKey | null
+  snapshotSalt: Uint8Array | null
 }
 
 const app = document.querySelector<HTMLDivElement>('#app')
@@ -37,6 +55,7 @@ if (!app) throw new Error('Missing app root')
 const root = app
 
 const state: AppState = {
+  booting: true,
   view: 'load',
   file: null,
   session: null,
@@ -49,14 +68,23 @@ const state: AppState = {
   passwordError: '',
   saveStatus: '',
   busy: false,
+  hasUnexportedChanges: false,
+  persistedSnapshot: null,
+  snapshotKey: null,
+  snapshotSalt: null,
 }
 
 installNoPersistenceGuards()
 bindLifecycleCleanup()
 document.addEventListener('keydown', handleOverlayEscape)
-render()
+void initializeApp()
 
 function render(): void {
+  if (state.booting) {
+    root.innerHTML = '<main class="shell" data-view="boot"></main>'
+    return
+  }
+
   root.innerHTML = `
     <main class="shell" data-view="${state.view}">
       <section class="topbar">
@@ -94,7 +122,7 @@ function renderTopbarActions(session: JournalSession): string {
 function renderLockIcon(locked: boolean): string {
   const shackle = locked
     ? '<path d="M7 10V7a5 5 0 0 1 10 0v3" />'
-    : '<path d="M9 10V7.5a3.5 3.5 0 0 1 6.2-2.1" /><path d="M15.8 5.2l2.2-2.2" />'
+    : '<path d="M17 10V7a5 5 0 0 0-8.6-3.5" /><path d="M8.4 3.5L6 6" />'
   return `
     <svg class="lock-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
       ${shackle}
@@ -119,13 +147,23 @@ function renderBody(): string {
     return renderJournal(state.session)
   }
 
+  if (state.view === 'journal' && state.persistedSnapshot && state.encryptionOverlay?.mode === 'restore' && state.encryptionOverlay.context === 'in-place') {
+    return `
+      <section class="journal-actions">
+        <div class="journal-actions-status">
+          <p class="status">locked</p>
+        </div>
+        <div class="journal-actions-center"></div>
+      </section>
+      <section class="entries" aria-label="Entries"></section>
+    `
+  }
+
   return `
     <section class="load-options">
       <div class="drop-zone" id="dropZone">
         <input id="fileInput" type="file" class="file-input">
-        <label for="fileInput">
-          <span>open</span>
-        </label>
+        <button id="openJournal" type="button">open</button>
       </div>
       <div class="new-journal-card">
         ${state.passwordError ? `<p class="status error">${escapeHtml(state.passwordError)}</p>` : ''}
@@ -167,12 +205,19 @@ function renderWarnings(session: JournalSession): string {
 
 function renderEntry(entry: JournalEntry): string {
   const annotationDocument = parseAnnotationDocument(entry.rawText)
+  const split = splitEntryText(annotationDocument.mainText)
+  const titleContent = trimAnnotationSegments(
+    sliceAnnotationSegments(annotationDocument.content, split.titleStart, split.titleEnd),
+  )
+  const bodyContent = trimAnnotationSegments(
+    sliceAnnotationSegments(annotationDocument.content, split.bodyStart, annotationDocument.mainText.length),
+  )
   return `
     <article class="entry ${entry.source === 'session-new' ? 'session-new' : ''}" data-entry-id="${escapeHtml(entry.id)}">
       <time datetime="${entry.timestampUtc.toISOString()}">${formatDisplayDate(entry.timestampUtc)}</time>
       <div>
-        <h2>${renderAnnotatedText(entry.title, annotationDocument.definitions)}${entry.starred ? ' *' : ''}</h2>
-        ${entry.body ? `<p>${renderAnnotatedText(entry.body, annotationDocument.definitions)}</p>` : ''}
+        <h2>${renderAnnotationSegments(titleContent)}${entry.starred ? ' *' : ''}</h2>
+        ${bodyContent.length > 0 ? `<p>${renderAnnotationSegments(bodyContent)}</p>` : ''}
       </div>
       <div class="entry-side">
         <button class="ghost-button edit-entry" type="button" data-entry-id="${escapeHtml(entry.id)}">edit</button>
@@ -240,8 +285,9 @@ function renderEncryptionOverlay(): string {
   if (!state.encryptionOverlay) return ''
   const encrypting = state.encryptionOverlay.mode === 'encrypt'
   const loading = state.encryptionOverlay.mode === 'load'
-  const saving = state.encryptionOverlay.mode === 'save'
-  const title = encrypting ? 'Set encryption password' : loading ? 'Open encrypted journal' : saving ? 'Save encrypted journal' : 'Confirm password'
+  const restoreOverlay = state.encryptionOverlay.mode === 'restore' ? state.encryptionOverlay : null
+  const canCancel = restoreOverlay ? false : true
+  const title = getEncryptionOverlayTitle(state.encryptionOverlay)
   const fallbackStatus = loading
       ? `${3 - state.passwordAttempts} attempts remaining.`
       : ''
@@ -252,12 +298,12 @@ function renderEncryptionOverlay(): string {
         <form id="encryptionForm" autocomplete="off">
           <div class="overlay-header">
             <h2 id="encryptionOverlayTitle">${title}</h2>
-            <button class="ghost-button" id="closeEncryptionOverlay" type="button">no</button>
+            ${canCancel ? '<button class="ghost-button" id="closeEncryptionOverlay" type="button">no</button>' : ''}
           </div>
-          <label for="encryptionPassword">Password</label>
+          <label for="encryptionPassword">password</label>
           <input id="encryptionPassword" name="encryptionPassword" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
           ${encrypting ? `
-            <label for="encryptionPasswordConfirm">Repeat password</label>
+            <label for="encryptionPasswordConfirm">confirm</label>
             <input id="encryptionPasswordConfirm" name="encryptionPasswordConfirm" type="password" autocomplete="off" autocapitalize="off" spellcheck="false">
           ` : ''}
           ${status ? `<p class="status ${state.encryptionOverlay.error ? 'error' : ''}">${status}</p>` : ''}
@@ -270,8 +316,24 @@ function renderEncryptionOverlay(): string {
   `
 }
 
+function getEncryptionOverlayTitle(overlay: EncryptionOverlay): string {
+  switch (overlay.mode) {
+    case 'encrypt':
+      return 'lock journal'
+    case 'load':
+      return 'unlock journal'
+    case 'save':
+      return 'lock journal'
+    case 'restore':
+      return 'unlock journal'
+    case 'decrypt':
+      return 'confirm'
+  }
+}
+
 function bindCurrentView(): void {
   document.querySelector<HTMLButtonElement>('#closeJournal')?.addEventListener('click', () => {
+    if (state.hasUnexportedChanges && !window.confirm('Close the journal without exporting the latest changes?')) return
     wipeAndReset('load')
   })
 
@@ -280,7 +342,11 @@ function bindCurrentView(): void {
   })
 
   document.querySelector<HTMLButtonElement>('#newJournal')?.addEventListener('click', () => {
-    createNewJournal()
+    void handleNewJournalRequest()
+  })
+
+  document.querySelector<HTMLButtonElement>('#openJournal')?.addEventListener('click', () => {
+    void handleOpenJournalRequest()
   })
 
   document.querySelector<HTMLButtonElement>('#toggleEncryption')?.addEventListener('click', () => {
@@ -372,7 +438,7 @@ function bindCurrentView(): void {
   })
 
   document.querySelector<HTMLButtonElement>('#startAnnotation')?.addEventListener('click', () => {
-    startInlineAnnotation()
+    startBlockAnnotation()
   })
 
   document.querySelector<HTMLButtonElement>('#closeAnnotationOverlay')?.addEventListener('click', () => {
@@ -401,26 +467,47 @@ function bindCurrentView(): void {
   })
 
   const overlayEntryForm = document.querySelector<HTMLFormElement>('#overlayEntryForm')
+  const overlayEntryText = document.querySelector<HTMLTextAreaElement>('#overlayEntryText')
+  overlayEntryText?.addEventListener('keydown', (event) => {
+    if ((event.ctrlKey || event.metaKey) && event.code === 'Space') {
+      event.preventDefault()
+      startCompactAnnotation()
+      return
+    }
+
+    if (event.key !== 'Enter') return
+
+    if (event.ctrlKey || event.metaKey) {
+      event.preventDefault()
+      startBlockAnnotation()
+      return
+    }
+
+    event.preventDefault()
+    insertIndentedNewline(overlayEntryText)
+  })
+
   overlayEntryForm?.addEventListener('submit', (event) => {
     event.preventDefault()
-    const entryText = document.querySelector<HTMLTextAreaElement>('#overlayEntryText')
-    if (!state.session || !state.entryOverlay || !entryText?.value.trim()) return
+    if (!state.session || !state.entryOverlay || !overlayEntryText?.value.trim()) return
 
     if (state.entryOverlay.mode === 'create') {
-      const entry = createEntryFromRaw(entryText.value, state.entryDraftTimestampUtc ?? createDraftTimestamp())
+      const entry = createEntryFromRaw(overlayEntryText.value, state.entryDraftTimestampUtc ?? createDraftTimestamp())
       state.session.entries = sortEntries([...state.session.entries, entry])
     } else {
       const entryId = state.entryOverlay.entryId
       state.session.entries = sortEntries(state.session.entries.map((entry) => (
-        entry.id === entryId ? updateEntryRawText(entry, entryText.value) : entry
+        entry.id === entryId ? updateEntryRawText(entry, overlayEntryText.value) : entry
       )))
     }
 
-    clearSensitiveFormElement(entryText)
+    clearSensitiveFormElement(overlayEntryText)
     state.entryOverlay = null
     state.entryDraftText = null
     state.entryDraftTimestampUtc = null
     state.annotationOverlay = null
+    state.hasUnexportedChanges = true
+    void persistCurrentSession()
     render()
   })
 }
@@ -484,7 +571,12 @@ function createNewJournal(): void {
   state.passwordError = ''
   state.saveStatus = ''
   state.busy = false
+  state.hasUnexportedChanges = false
   state.view = 'journal'
+  state.persistedSnapshot = null
+  state.snapshotKey = null
+  state.snapshotSalt = null
+  void persistCurrentSession()
   render()
 }
 
@@ -501,6 +593,10 @@ async function handleFile(file: File): Promise<void> {
   state.passwordError = ''
   state.saveStatus = ''
   state.busy = true
+  state.hasUnexportedChanges = false
+  state.persistedSnapshot = null
+  state.snapshotKey = null
+  state.snapshotSalt = null
   render()
 
   try {
@@ -509,6 +605,8 @@ async function handleFile(file: File): Promise<void> {
       state.encryptionOverlay = { mode: 'load', error: '' }
     } else {
       state.session = await loadPlainJournal(file)
+      state.hasUnexportedChanges = false
+      await persistCurrentSession()
       state.view = 'journal'
     }
   } catch (error) {
@@ -533,7 +631,12 @@ function wipeAndReset(view: View): void {
   state.passwordError = ''
   state.saveStatus = ''
   state.busy = false
+  state.hasUnexportedChanges = false
+  state.persistedSnapshot = null
+  state.snapshotKey = null
+  state.snapshotSalt = null
   state.view = view
+  void clearPersistedSnapshot()
   render()
 }
 
@@ -552,6 +655,9 @@ function closeEncryptionOverlay(): void {
   const confirmation = document.querySelector<HTMLInputElement>('#encryptionPasswordConfirm')
   if (password) clearSensitiveFormElement(password)
   if (confirmation) clearSensitiveFormElement(confirmation)
+  if (state.encryptionOverlay?.mode === 'restore') {
+    return
+  }
   if (state.encryptionOverlay?.mode === 'load') {
     state.file = null
     state.passwordAttempts = 0
@@ -579,18 +685,17 @@ function openAnnotationOverlay(): void {
   }
 
   const selectedText = entryText.value.slice(selectionStart, selectionEnd).trim()
-  const [firstWord = '', ...remainingWords] = selectedText.split(/\s+/)
   state.entryDraftText = entryText.value
   state.annotationOverlay = {
     selectionStart,
     selectionEnd,
-    label: normalizeLabel(firstWord.replace(/^[^\w']+|[^\w']+$/g, '')),
-    content: remainingWords.join(' '),
+    label: '',
+    content: selectedText,
   }
   render()
 }
 
-function startInlineAnnotation(): void {
+function startBlockAnnotation(): void {
   const entryText = document.querySelector<HTMLTextAreaElement>('#overlayEntryText')
   if (!entryText) return
 
@@ -608,14 +713,43 @@ function startInlineAnnotation(): void {
     return
   }
 
-  const reference = `[${label}]`
   const before = entryText.value.slice(0, selectionStart)
   const after = entryText.value.slice(selectionEnd)
-  const body = `${before}${reference}${after}`.trimEnd()
-  const separator = body ? '\n\n' : ''
-  const definition = `[${label}]: `
-  const nextValue = `${body}${separator}${definition}`
-  const caret = nextValue.length
+  const baseIndent = getLineIndent(entryText.value, selectionStart)
+  const contentIndent = `${baseIndent}    `
+  const block = `((${label}\n${contentIndent}\n${baseIndent}))`
+  const nextValue = `${before}${block}${after}`
+  const caret = before.length + label.length + 3 + contentIndent.length
+
+  entryText.value = nextValue
+  state.entryDraftText = nextValue
+  entryText.focus()
+  entryText.setSelectionRange(caret, caret)
+}
+
+function startCompactAnnotation(): void {
+  const entryText = document.querySelector<HTMLTextAreaElement>('#overlayEntryText')
+  if (!entryText) return
+
+  const selectionStart = entryText.selectionStart
+  const selectionEnd = entryText.selectionEnd
+  if (selectionStart === selectionEnd) {
+    entryText.focus()
+    return
+  }
+
+  const selectedText = entryText.value.slice(selectionStart, selectionEnd)
+  const label = normalizeAnnotationLabel(selectedText)
+  if (!label) {
+    entryText.focus()
+    return
+  }
+
+  const before = entryText.value.slice(0, selectionStart)
+  const after = entryText.value.slice(selectionEnd)
+  const annotation = `((${label} | ))`
+  const nextValue = `${before}${annotation}${after}`
+  const caret = before.length + annotation.length - 2
 
   entryText.value = nextValue
   state.entryDraftText = nextValue
@@ -624,7 +758,18 @@ function startInlineAnnotation(): void {
 }
 
 function normalizeAnnotationLabel(value: string): string {
-  return normalizeLabel(value.replace(/[\[\]\r\n]+/g, ' '))
+  return normalizeLabel(value.replace(/[()\r\n]+/g, ' '))
+}
+
+function insertIndentedNewline(entryText: HTMLTextAreaElement): void {
+  const { selectionStart, selectionEnd, value } = entryText
+  if (shouldReuseExistingEmptyContentLine(value, selectionStart, selectionEnd)) {
+    return
+  }
+
+  const nextIndent = getNextLineIndent(value, selectionStart)
+  entryText.setRangeText(`\n${nextIndent}`, selectionStart, selectionEnd, 'end')
+  state.entryDraftText = entryText.value
 }
 
 function applyAnnotationOverlay(): void {
@@ -641,14 +786,10 @@ function applyAnnotationOverlay(): void {
   }
 
   const { selectionStart, selectionEnd } = state.annotationOverlay
-  const reference = `[${label}]`
-  const definition = `[${label}]: ${content}`
   const draft = state.entryDraftText
   const before = draft.slice(0, selectionStart)
   const after = draft.slice(selectionEnd)
-  const body = `${before}${reference}${after}`.trimEnd()
-  const separator = body ? '\n\n' : ''
-  state.entryDraftText = `${body}${separator}${definition}`
+  state.entryDraftText = `${before}${buildAnnotationBlock(label, content, getLineIndent(draft, selectionStart))}${after}`
   clearSensitiveFormElement(contentInput)
   clearSensitiveFormElement(labelInput)
   state.annotationOverlay = null
@@ -660,7 +801,13 @@ function handleOverlayEscape(event: KeyboardEvent): void {
   const cancelButton = document.querySelector<HTMLButtonElement>(
     '.encryption-overlay #closeEncryptionOverlay, .annotation-overlay #closeAnnotationOverlay, .entry-overlay #closeEntryOverlay',
   )
-  cancelButton?.click()
+  if (cancelButton) {
+    cancelButton.click()
+    return
+  }
+  if (state.view === 'journal' && state.session && !state.busy) {
+    void lockCurrentSession()
+  }
 }
 
 async function applyEncryptionOverlay(): Promise<void> {
@@ -674,6 +821,11 @@ async function applyEncryptionOverlay(): Promise<void> {
 
   if (state.encryptionOverlay.mode === 'load') {
     await handleEncryptedFilePassword(passwordInput)
+    return
+  }
+
+  if (state.encryptionOverlay.mode === 'restore') {
+    await handleRestorePassword(passwordInput)
     return
   }
 
@@ -699,6 +851,8 @@ async function applyEncryptionOverlay(): Promise<void> {
     }
 
     const verifier = await createPasswordVerifier(password)
+    const snapshotSalt = randomBytes(16)
+    const snapshotKey = await deriveSnapshotEncryptionKey(password, snapshotSalt)
     clearSensitiveFormElement(passwordInput)
     if (confirmationInput) clearSensitiveFormElement(confirmationInput)
     state.session.passwordVerifier = verifier
@@ -708,6 +862,10 @@ async function applyEncryptionOverlay(): Promise<void> {
       sourceBytes: state.session.sourceBytes,
     })
     state.session.sourceBytes = null
+    state.snapshotSalt = snapshotSalt
+    state.snapshotKey = snapshotKey
+    state.hasUnexportedChanges = true
+    await persistCurrentSession()
     state.encryptionOverlay = null
     render()
     return
@@ -724,6 +882,11 @@ async function applyEncryptionOverlay(): Promise<void> {
   wipePasswordVerifier(state.session)
   state.session.isEncrypted = false
   state.session.encryptionFormat = 'plaintext'
+  state.snapshotKey = null
+  state.snapshotSalt = null
+  state.persistedSnapshot = null
+  state.hasUnexportedChanges = true
+  await persistCurrentSession()
   state.encryptionOverlay = null
   render()
 }
@@ -779,6 +942,8 @@ async function saveCurrentSession(password?: string): Promise<void> {
         state.session.sourceBytes = bytes.slice()
         state.session.encryptionFormat = 'jrnlv2'
       }
+      state.hasUnexportedChanges = false
+      await persistCurrentSession()
       state.saveStatus = `saved ${fileName}`
       state.encryptionOverlay = null
     } finally {
@@ -810,6 +975,11 @@ async function handleEncryptedFilePassword(passwordInput: HTMLInputElement): Pro
 
   try {
     state.session = await loadEncryptedJournal(state.file, password)
+    state.session.passwordVerifier = await createPasswordVerifier(password)
+    state.snapshotSalt = randomBytes(16)
+    state.snapshotKey = await deriveSnapshotEncryptionKey(password, state.snapshotSalt)
+    state.hasUnexportedChanges = false
+    await persistCurrentSession()
     state.view = 'journal'
     state.encryptionOverlay = null
   } catch (error) {
@@ -823,6 +993,41 @@ async function handleEncryptedFilePassword(passwordInput: HTMLInputElement): Pro
       error: error instanceof DecryptionFailedError
         ? `Incorrect password. ${3 - state.passwordAttempts} attempts remaining.`
         : 'This encrypted journal could not be decrypted.',
+    }
+  } finally {
+    state.busy = false
+    render()
+  }
+}
+
+async function handleRestorePassword(passwordInput: HTMLInputElement): Promise<void> {
+  if (!state.persistedSnapshot || !state.encryptionOverlay || state.encryptionOverlay.mode !== 'restore') return
+  const password = passwordInput.value
+  clearSensitiveFormElement(passwordInput)
+  state.busy = true
+  state.encryptionOverlay.error = ''
+  const restoreContext = state.encryptionOverlay.context
+  render()
+
+  try {
+    const restored = await restorePersistedSnapshot(state.persistedSnapshot, password)
+    const restoredState = deserializeSnapshotPayload(restored.data)
+    state.session = restoredState.session
+    state.session.fileName = restored.fileName || state.persistedSnapshot.fileName
+    state.hasUnexportedChanges = restoredState.hasUnexportedChanges
+    if (state.session.isEncrypted && !state.session.passwordVerifier) {
+      state.session.passwordVerifier = await createPasswordVerifier(password)
+    }
+    state.snapshotSalt = state.persistedSnapshot.salt.slice()
+    state.snapshotKey = await deriveSnapshotEncryptionKey(password, state.snapshotSalt)
+    state.view = 'journal'
+    state.encryptionOverlay = null
+    state.passwordAttempts = 0
+  } catch (error) {
+    state.encryptionOverlay = {
+      mode: 'restore',
+      context: restoreContext,
+      error: error instanceof DecryptionFailedError ? 'Incorrect password.' : 'The stored journal snapshot could not be restored.',
     }
   } finally {
     state.busy = false
@@ -861,9 +1066,150 @@ function sortEntries(entries: JournalEntry[]): JournalEntry[] {
 }
 
 function bindLifecycleCleanup(): void {
-  const cleanup = () => wipeSessionLike(state.session)
+  const cleanup = () => {
+    wipeSessionLike(state.session)
+    state.snapshotKey = null
+  }
   window.addEventListener('pagehide', cleanup)
   window.addEventListener('beforeunload', cleanup)
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      void lockCurrentSession()
+      return
+    }
+    if (document.visibilityState === 'visible') {
+      void restoreLockedSession()
+    }
+  })
+}
+
+async function initializeApp(): Promise<void> {
+  render()
+  try {
+    const snapshot = await loadPersistedSnapshot()
+    if (!snapshot) return
+    state.persistedSnapshot = snapshot
+    state.snapshotSalt = snapshot.salt.slice()
+    if (!snapshot.requiresPassword) {
+      const restored = await restorePersistedSnapshot(snapshot, STATIC_SNAPSHOT_PASSWORD)
+      const restoredState = deserializeSnapshotPayload(restored.data)
+      state.session = restoredState.session
+      state.session.fileName = restored.fileName || snapshot.fileName
+      state.hasUnexportedChanges = restoredState.hasUnexportedChanges
+      state.view = 'journal'
+    } else {
+      state.encryptionOverlay = { mode: 'restore', context: 'in-place', error: '' }
+    }
+  } catch {
+    state.passwordError = 'Stored journal snapshot could not be read.'
+  } finally {
+    state.booting = false
+    render()
+  }
+}
+
+async function persistCurrentSession(): Promise<void> {
+  if (!state.session) return
+  if (!state.snapshotSalt) {
+    state.snapshotSalt = randomBytes(16)
+  }
+  const key = state.session.isEncrypted
+    ? state.snapshotKey
+    : await deriveSnapshotEncryptionKey(STATIC_SNAPSHOT_PASSWORD, state.snapshotSalt)
+  if (!key) return
+
+  await savePersistedSnapshot(
+    state.session.fileName,
+    state.session.isEncrypted,
+    {
+      fileName: state.session.fileName,
+      data: serializeSnapshotPayload(state.session, state.hasUnexportedChanges),
+    },
+    key,
+    state.snapshotSalt,
+  )
+  state.persistedSnapshot = await loadPersistedSnapshot()
+}
+
+async function lockCurrentSession(): Promise<void> {
+  if (!state.session) return
+  await persistCurrentSession()
+  wipeSessionLike(state.session)
+  state.file = null
+  state.session = null
+  state.entryOverlay = null
+  state.encryptionOverlay = state.persistedSnapshot?.requiresPassword ? { mode: 'restore', context: 'in-place', error: '' } : null
+  state.annotationOverlay = null
+  state.entryDraftText = null
+  state.entryDraftTimestampUtc = null
+  state.passwordAttempts = 0
+  state.passwordError = ''
+  state.saveStatus = ''
+  state.busy = false
+  state.hasUnexportedChanges = false
+  state.snapshotKey = null
+  state.view = 'journal'
+  state.encryptionOverlay = state.persistedSnapshot?.requiresPassword ? { mode: 'restore', context: 'in-place', error: '' } : null
+  render()
+}
+
+async function restoreLockedSession(): Promise<void> {
+  if (state.session || state.busy || !state.persistedSnapshot) return
+  if (state.persistedSnapshot.requiresPassword) {
+    if (state.encryptionOverlay?.mode !== 'restore' || state.encryptionOverlay.context !== 'in-place') {
+      state.encryptionOverlay = { mode: 'restore', context: 'in-place', error: '' }
+      state.view = 'journal'
+      render()
+    }
+    return
+  }
+
+  state.busy = true
+  render()
+  try {
+    const restored = await restorePersistedSnapshot(state.persistedSnapshot, STATIC_SNAPSHOT_PASSWORD)
+    const restoredState = deserializeSnapshotPayload(restored.data)
+    state.session = restoredState.session
+    state.session.fileName = restored.fileName || state.persistedSnapshot.fileName
+    state.hasUnexportedChanges = restoredState.hasUnexportedChanges
+    state.view = 'journal'
+    state.encryptionOverlay = null
+    state.passwordAttempts = 0
+  } catch {
+    state.passwordError = 'Stored journal snapshot could not be read.'
+    state.persistedSnapshot = null
+    state.snapshotSalt = null
+    await clearPersistedSnapshot()
+  } finally {
+    state.busy = false
+    render()
+  }
+}
+
+async function handleNewJournalRequest(): Promise<void> {
+  if (state.session) {
+    createNewJournal()
+    return
+  }
+  createNewJournal()
+}
+
+async function handleOpenJournalRequest(): Promise<void> {
+  if (state.session) return
+  requestFileSelection()
+}
+
+function requestFileSelection(): void {
+  const input = document.querySelector<HTMLInputElement>('#fileInput')
+  if (!input) return
+  input.value = ''
+  input.click()
+}
+
+function randomBytes(length: number): Uint8Array {
+  const bytes = new Uint8Array(length)
+  crypto.getRandomValues(bytes)
+  return bytes
 }
 
 function formatDisplayDate(date: Date): string {
@@ -880,39 +1226,79 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#039;')
 }
 
-function renderAnnotatedText(
-  text: string,
-  definitions: Map<string, { content: string }>,
-  seen = new Set<string>(),
-): string {
-  const referenceRe = /\[([^\]\r\n]+)\]/g
+function renderAnnotationSegments(content: AnnotationSegment[], seen = new Set<AnnotationNode>()): string {
   let output = ''
-  let cursor = 0
-
-  for (const match of text.matchAll(referenceRe)) {
-    const index = match.index ?? 0
-    const rawLabel = match[1]
-    const label = normalizeLabel(rawLabel)
-    output += escapeHtmlWithBreaks(text.slice(cursor, index))
-
-    const definition = definitions.get(label)
-    if (!definition) {
-      output += escapeHtml(match[0])
-    } else if (seen.has(label)) {
-      output += `<span class="annotation-cycle">${escapeHtml(label)}</span>`
-    } else {
-      const nestedSeen = new Set(seen)
-      nestedSeen.add(label)
-      output += `<span class="annotation"><button class="annotation-toggle" type="button" aria-expanded="false">${escapeHtml(label)}</button><span class="annotation-content" hidden>${renderAnnotatedText(definition.content, definitions, nestedSeen)}</span></span>`
+  for (const segment of content) {
+    if (typeof segment === 'string') {
+      output += escapeHtmlWithBreaks(segment)
+      continue
     }
 
-    cursor = index + match[0].length
-  }
+    if (seen.has(segment)) {
+      output += `<span class="annotation-cycle">${escapeHtml(segment.label)}</span>`
+      continue
+    }
 
-  output += escapeHtmlWithBreaks(text.slice(cursor))
+    const nestedSeen = new Set(seen)
+    nestedSeen.add(segment)
+    output += `<span class="annotation annotation-${segment.display}"><button class="annotation-toggle" type="button" aria-expanded="false">${escapeHtml(segment.label)}</button><span class="annotation-content" hidden>${renderAnnotationSegments(segment.content, nestedSeen)}</span></span>`
+  }
   return output
 }
 
 function escapeHtmlWithBreaks(value: string): string {
   return escapeHtml(value).replace(/\n/g, '<br>')
+}
+
+function buildAnnotationBlock(label: string, content: string, baseIndent = ''): string {
+  const indentedContent = indentAnnotationContent(content, baseIndent)
+  return indentedContent
+    ? `((${label}\n${indentedContent}\n${baseIndent}))`
+    : `((${label}\n${baseIndent}))`
+}
+
+function indentAnnotationContent(content: string, baseIndent = ''): string {
+  const trimmed = content.trim()
+  if (!trimmed) return ''
+  return trimmed
+    .split(/\r?\n/)
+    .map((line) => `${baseIndent}    ${line}`)
+    .join('\n')
+}
+
+function getLineIndent(text: string, index: number): string {
+  const lineStart = text.lastIndexOf('\n', Math.max(0, index - 1)) + 1
+  const line = text.slice(lineStart, index)
+  return line.match(/^[ \t]*/)?.[0] ?? ''
+}
+
+function getNextLineIndent(text: string, index: number): string {
+  const lineStart = text.lastIndexOf('\n', Math.max(0, index - 1)) + 1
+  const lineBeforeCursor = text.slice(lineStart, index)
+  const currentIndent = lineBeforeCursor.match(/^[ \t]*/)?.[0] ?? ''
+  const lastOpenBracket = lineBeforeCursor.lastIndexOf('((')
+  const lastCloseBracket = lineBeforeCursor.lastIndexOf('))')
+
+  if (lastOpenBracket > lastCloseBracket) {
+    return `${currentIndent}    `
+  }
+
+  return currentIndent
+}
+
+function shouldReuseExistingEmptyContentLine(text: string, selectionStart: number, selectionEnd: number): boolean {
+  if (selectionStart !== selectionEnd) return false
+
+  const lineStart = text.lastIndexOf('\n', Math.max(0, selectionStart - 1)) + 1
+  const lineEnd = text.indexOf('\n', selectionStart)
+  if (lineEnd < 0) return false
+
+  const currentLine = text.slice(lineStart, lineEnd)
+  if (currentLine.trim() !== '') return false
+  if (selectionStart !== lineEnd) return false
+
+  const nextLineStart = lineEnd + 1
+  const nextLineEnd = text.indexOf('\n', nextLineStart)
+  const nextLine = text.slice(nextLineStart, nextLineEnd < 0 ? text.length : nextLineEnd)
+  return /^[ \t]*\)\)$/.test(nextLine)
 }
