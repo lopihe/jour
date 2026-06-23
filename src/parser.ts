@@ -150,19 +150,24 @@ export interface EntryTextSplit {
 export function splitEntryText(text: string): EntryTextSplit {
   const leftTrimLength = text.match(/^\s*/)?.[0].length ?? 0
   const leftTrimmed = text.slice(leftTrimLength)
-  const newline = leftTrimmed.search(/\n/)
-  if (newline >= 0) {
+  const newlineMatch = /\r?\n/.exec(leftTrimmed)
+  const newline = newlineMatch?.index ?? -1
+  const newlineLength = newlineMatch?.[0].length ?? 0
+  const sentence = SENTENCE_SPLITTER_RE.exec(leftTrimmed)
+  const sentenceEnd = sentence ? sentence.index + sentence[0].length : -1
+  const splitEnd = getLeadSplitEnd(newline, sentenceEnd)
+
+  if (splitEnd === newline && newline >= 0) {
     return {
       title: leftTrimmed.slice(0, newline).trim(),
-      body: leftTrimmed.slice(newline + 1).trim(),
+      body: leftTrimmed.slice(newline + newlineLength).trim(),
       titleStart: leftTrimLength,
       titleEnd: leftTrimLength + leftTrimmed.slice(0, newline).trimEnd().length,
-      bodyStart: leftTrimLength + newline + 1,
+      bodyStart: leftTrimLength + newline + newlineLength,
     }
   }
 
-  const sentence = SENTENCE_SPLITTER_RE.exec(leftTrimmed)
-  if (!sentence?.index && sentence?.index !== 0) {
+  if (splitEnd < 0) {
     const trimmed = leftTrimmed.trim()
     return {
       title: trimmed,
@@ -172,14 +177,19 @@ export function splitEntryText(text: string): EntryTextSplit {
       bodyStart: text.length,
     }
   }
-  const end = sentence.index + sentence[0].length
   return {
-    title: leftTrimmed.slice(0, end).trim(),
-    body: leftTrimmed.slice(end).trim(),
+    title: leftTrimmed.slice(0, splitEnd).trim(),
+    body: leftTrimmed.slice(splitEnd).trim(),
     titleStart: leftTrimLength,
-    titleEnd: leftTrimLength + leftTrimmed.slice(0, end).trimEnd().length,
-    bodyStart: leftTrimLength + end,
+    titleEnd: leftTrimLength + leftTrimmed.slice(0, splitEnd).trimEnd().length,
+    bodyStart: leftTrimLength + splitEnd,
   }
+}
+
+function getLeadSplitEnd(newline: number, sentenceEnd: number): number {
+  if (newline < 0) return sentenceEnd
+  if (sentenceEnd < 0) return newline
+  return Math.min(newline, sentenceEnd)
 }
 
 function parseJrnlTimestamp(value: string): Date | null {

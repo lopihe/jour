@@ -12,6 +12,8 @@
   --locked-hover: #2f7dbd;
   --close: #7a2424;
   --close-hover: #a23333;
+  --delete: #8f1f1f;
+  --delete-hover: #bc2d2d;
   --font: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
@@ -116,6 +118,11 @@ button:focus-visible {
   gap: 8px;
 }
 
+.topbar-actions-placeholder {
+  visibility: hidden;
+  pointer-events: none;
+}
+
 h1,
 h2,
 p {
@@ -155,10 +162,18 @@ h2 {
 
 .save-button {
   border-color: var(--mid);
-  background: var(--save);
+  background: var(--dark);
 }
 
 .save-button:hover {
+  background: var(--mid);
+}
+
+.save-button.saved {
+  background: var(--save);
+}
+
+.save-button.saved:hover {
   background: var(--save-hover);
 }
 
@@ -169,6 +184,15 @@ h2 {
 
 .close-button:hover {
   background: var(--close-hover);
+}
+
+.delete-entry-button {
+  border-color: var(--mid);
+  background: var(--delete);
+}
+
+.delete-entry-button:hover {
+  background: var(--delete-hover);
 }
 
 .danger,
@@ -205,6 +229,16 @@ h2 {
 .lock-icon {
   width: 18px;
   height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 2;
+}
+
+.trash-icon {
+  width: 17px;
+  height: 17px;
   fill: none;
   stroke: currentColor;
   stroke-linecap: round;
@@ -277,7 +311,6 @@ h2 {
   align-items: center;
   gap: 14px;
   padding: 18px clamp(14px, 4vw, 36px);
-  border-bottom: 1px solid var(--dark);
 }
 
 .journal-actions-status {
@@ -286,6 +319,16 @@ h2 {
 
 .journal-actions-center {
   justify-self: center;
+}
+
+.journal-actions-end {
+  justify-self: end;
+}
+
+.journal-actions-center button {
+  display: inline-grid;
+  place-items: center;
+  text-align: center;
 }
 
 #openNewEntry {
@@ -336,15 +379,16 @@ h2 {
 
 .entries {
   display: grid;
+  gap: 10px;
 }
 
 .entry {
   display: grid;
-  grid-template-columns: 132px minmax(0, 1fr) max-content;
-  gap: 20px;
+  grid-template-columns: 120px minmax(0, 1fr) max-content;
+  gap: 6px 16px;
   align-items: start;
-  padding: 24px clamp(14px, 4vw, 36px);
-  border-bottom: 1px solid var(--dark);
+  padding: 0 clamp(14px, 4vw, 36px);
+  background: var(--black);
 }
 
 .entry.session-new {
@@ -352,19 +396,24 @@ h2 {
 }
 
 .entry time {
-  color: var(--light);
+  color: #8a8a8a;
   font-family: var(--mono);
-  font-size: 0.8rem;
+  font-size: 0.76rem;
 }
 
-.entry h2 {
-  margin-bottom: 6px;
+.entry-copy {
+  display: grid;
+  gap: 10px;
 }
 
 .entry p {
-  margin-bottom: 0;
-  color: var(--light);
+  margin: 0;
+  color: #b4b4b4;
   white-space: normal;
+}
+
+.entry-lead {
+  color: var(--white);
 }
 
 .annotation {
@@ -413,6 +462,13 @@ h2 {
   display: flex;
   justify-content: flex-end;
   align-self: start;
+  opacity: 0.14;
+  transition: opacity 140ms ease;
+}
+
+.entry:hover .entry-side,
+.entry:focus-within .entry-side {
+  opacity: 1;
 }
 
 .empty-list,
